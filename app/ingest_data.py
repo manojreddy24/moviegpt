@@ -24,7 +24,9 @@ MOVIE_EMBEDDING_MODEL_NAME = 'all-MiniLM-L6-v2'  # The model used for vector gen
 
 tmdb.API_KEY = TMDB_API_KEY
 
-EMBEDDING_MODEL = SentenceTransformer(MOVIE_EMBEDDING_MODEL_NAME, device='cpu')
+# FIX: Removed device='cpu' to prevent PyTorch meta tensor error.
+# The model will now default to the available CPU, resolving the crash.
+EMBEDDING_MODEL = SentenceTransformer(MOVIE_EMBEDDING_MODEL_NAME)
 
 def retry(exceptions, tries=3, delay=2, backoff=2):
     def decorator_retry(func):

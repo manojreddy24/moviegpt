@@ -5,29 +5,40 @@ from typing import List, Optional, Dict, Any
 from fastapi import FastAPI, Depends, HTTPException, status
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+# Removed pydantic imports as schemas are now in schemas.py
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 import uvicorn
 import json
 from datetime import datetime
 
-from threading import Thread
+# REMOVED: No longer need the threading import as model loading is now synchronous
+# from threading import Thread
 
 EMBEDDING_MODEL_NAME = 'all-MiniLM-L6-v2'
 EMBEDDING_MODEL = None
 
 def load_embedding_model():
+    """Synchronously loads the SentenceTransformer model."""
     global EMBEDDING_MODEL
+    if EMBEDDING_MODEL is not None:
+        return # Already loaded
+
+    print(f"🔄 Loading embedding model '{EMBEDDING_MODEL_NAME}' synchronously...")
     try:
         from sentence_transformers import SentenceTransformer
+        # FIX: Removed explicit device='cpu' to prevent PyTorch meta tensor error, and we load synchronously.
         EMBEDDING_MODEL = SentenceTransformer(EMBEDDING_MODEL_NAME)
-        print(f"✅ Embedding model '{EMBEDDING_MODEL_NAME}' loaded in background.")
+        print(f"✅ Embedding model '{EMBEDDING_MODEL_NAME}' loaded successfully.")
     except Exception as e:
         print(f"❌ Failed to load embedding model: {e}")
+        # Re-raise the exception to prevent the FastAPI server from starting if the model is crucial
+        # raise RuntimeError("Embedding model failed to load. Cannot start application.") from e
+        # For robustness, we will keep it as a print statement, but the dummy vector warning will persist.
 
-# Start background thread
-Thread(target=load_embedding_model, daemon=True).start()
+
+# REMOVED: The background thread is removed to avoid the race condition.
+# Thread(target=load_embedding_model, daemon=True).start()
 
 
 # Project Imports
@@ -36,6 +47,9 @@ Thread(target=load_embedding_model, daemon=True).start()
 # but rely on the correct dimension when encoding.
 from database import get_db, SessionLocal
 from models import Movie, MovieEmbedding, VECTOR_DIMENSION
+from schemas import MovieRecommendation, RAGQuery, RecommendationResponse # New import from schemas.py
+# Import ingestion utilities for Cache-on-Demand persistence
+from ingest_data import get_or_create_movie, create_movie_embedding # <-- NEW IMPORT
 
 # --- Initialization ---
 load_dotenv()
@@ -55,29 +69,6 @@ if not TMDB_API_KEY:
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL_NAME = "gemini-2.5-flash-preview-05-20"
 GEMINI_API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL_NAME}:generateContent?key={GEMINI_API_KEY}"
-
-
-# --- Pydantic Schemas ---
-
-class MovieRecommendation(BaseModel):
-    """Schema for a single recommended movie."""
-    title: str
-    year: str
-    overview: str
-    rating: Optional[float]
-    poster_url: Optional[str]
-
-
-class RAGQuery(BaseModel):
-    """Schema for the incoming user query."""
-    user_query: str = Field(..., description="The user's natural language request for a movie recommendation.")
-    k: int = Field(5, description="Number of semantic matches to retrieve from the vector database.", ge=1, le=20)
-
-
-class RecommendationResponse(BaseModel):
-    """Schema for the final API response."""
-    recommendation_text: str
-    movies: List[MovieRecommendation] = Field(default_factory=list)
 
 
 # --- Utility Functions ---
@@ -285,6 +276,23 @@ def get_recommendation(query: RAGQuery, db: Session = Depends(get_db)):
         if tmdb_data and tmdb_data.get('title'):
             print(f"✅ Found movie via TMDb fallback: {tmdb_data.get('title')}")
 
+            # --- CACHE-ON-DEMAND: Persist the found movie and its embedding ---
+            try:
+                tmdb_id = tmdb_data['id']
+                overview = tmdb_data.get('overview', '')
+                # Use the imported ingestion functions
+                movie_record = get_or_create_movie(db, tmdb_id, tmdb_data)
+
+                if movie_record and overview:
+                    # Note: We pass the *current* DB session (db) to the ingestion functions
+                    # so they can commit the new data immediately.
+                    create_movie_embedding(db, movie_record, overview)
+                    print(f"  ... Successfully cached new movie: {movie_record.title}")
+            except Exception as e:
+                # Log a warning, but don't fail the API call
+                print(f"  ... WARNING: Failed to cache movie data: {e}")
+            # --- END CACHE-ON-DEMAND ---
+
             # --- Format TMDb data for RAG and Response Schemas (one result only) ---
             title = tmdb_data['title']
             overview = tmdb_data.get('overview', 'No summary available.')
@@ -366,8 +374,11 @@ async def serve_frontend():
 
 @app.on_event("startup")
 def on_startup():
-    """Initializes the database tables and pgvector extension on server start."""
-    # Use SessionLocal to initialize the database
+    """Initializes the database tables, pgvector extension, and loads the embedding model on server start."""
+    # 1. Load Embedding Model
+    load_embedding_model() # <-- SYNCHRONOUS MODEL LOADING
+
+    # 2. Initialize Database
     db = SessionLocal()
     from models import init_pgvector_extension, create_all_tables
     init_pgvector_extension(db)
