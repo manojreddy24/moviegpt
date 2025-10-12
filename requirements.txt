@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+standard
+sqlalchemy
+psycopg2-binary # Postgres driver
+pgvector
+python-dotenv
+requests # for LLM API calls and TMDb in a future client
+pydantic
+sentence-transformers # For generating movie embeddings locally (requires PyTorch)
+tmdbsimple # Convenient wrapper for TMDb API

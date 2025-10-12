@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Movie GPT Recommender</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+    <style>
+        /* Custom styling for sleek aesthetic */
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #0d1117;
+        }
+        .chat-container {
+            max-height: 80vh;
+            overflow-y: auto;
+            scroll-behavior: smooth;
+        }
+        .user-bubble {
+            background-color: #1f2937;
+            color: #ffffff;
+            border-bottom-right-radius: 0;
+            max-width: 90%;
+            word-wrap: break-word;
+        }
+        .llm-bubble {
+            background-color: #3b82f6;
+            color: #ffffff;
+            border-bottom-left-radius: 0;
+            max-width: 90%;
+            word-wrap: break-word;
+        }
+        /* Custom scrollbar for aesthetics */
+        .chat-container::-webkit-scrollbar {
+            width: 6px;
+        }
+        .chat-container::-webkit-scrollbar-thumb {
+            background: #4b5563;
+            border-radius: 3px;
+        }
+        .chat-container::-webkit-scrollbar-track {
+            background: #1f2937;
+        }
+    </style>
+</head>
+<body class="flex items-center justify-center min-h-screen p-4">
+
+    <!-- Main Chat Interface -->
+    <div class="w-full max-w-4xl bg-gray-800 shadow-2xl rounded-xl flex flex-col h-[90vh]">
+
+        <!-- Header -->
+        <header class="p-4 border-b border-gray-700 rounded-t-xl">
+            <h1 class="text-xl font-bold text-white flex items-center">
+                <svg class="w-6 h-6 mr-2 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.775v4.309a1 1 0 001.555.832l3.197-2.132c.563-.375.563-1.161 0-1.536z"></path>
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path>
+                </svg>
+                Movie GPT RAG System
+            </h1>
+        </header>
+
+        <!-- Chat Messages Container -->
+        <main id="chat-messages" class="flex-grow p-4 space-y-4 chat-container">
+            <!-- Initial Bot Message -->
+            <div class="flex justify-start">
+                <div class="llm-bubble p-3 rounded-lg shadow">
+                    Hello! I am Movie GPT. Tell me what kind of movie you're looking for, and I'll find the best recommendation for you from my database!
+                </div>
+            </div>
+            <!-- Dynamic messages will be appended here -->
+        </main>
+
+        <!-- Input Area -->
+        <footer class="p-4 border-t border-gray-700 flex space-x-3 rounded-b-xl">
+            <input type="text" id="user-input" placeholder="e.g., Recommend a dark, funny sci-fi movie from the last few years..."
+                   class="flex-grow p-3 bg-gray-700 text-white border border-gray-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 placeholder-gray-400"
+                   onkeydown="if(event.key === 'Enter') sendMessage()">
+            <button id="send-button" onclick="sendMessage()"
+                    class="px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg shadow-md transition duration-200 disabled:opacity-50 disabled:cursor-not-allowed">
+                Send
+            </button>
+        </footer>
+    </div>
+
+    <!-- JavaScript Logic -->
+    <script>
+        // NOTE: The API_BASE_URL is now implicitly the same server, but we use a full path for safety.
+        // If deployed, this should be the deployed base URL.
+        const API_BASE_URL = window.location.origin;
+        const RECOMMEND_ENDPOINT = "/recommend";
+        const chatMessages = document.getElementById('chat-messages');
+        const userInput = document.getElementById('user-input');
+        const sendButton = document.getElementById('send-button');
+
+        // Helper to scroll to the bottom of the chat
+        function scrollToBottom() {
+            chatMessages.scrollTop = chatMessages.scrollHeight;
+        }
+
+        // Helper to create a user message bubble
+        function createUserMessage(message) {
+            const messageDiv = document.createElement('div');
+            messageDiv.className = "flex justify-end";
+            messageDiv.innerHTML = `<div class="user-bubble p-3 rounded-lg shadow">${message}</div>`;
+            chatMessages.appendChild(messageDiv);
+            scrollToBottom();
+        }
+
+        // Helper to create a generic bot message bubble
+        function createLLMMessage(message) {
+            const messageDiv = document.createElement('div');
+            messageDiv.className = "flex justify-start";
+            messageDiv.innerHTML = `<div class="llm-bubble p-3 rounded-lg shadow">${message}</div>`;
+            chatMessages.appendChild(messageDiv);
+            scrollToBottom();
+        }
+
+        // Helper to create a loading indicator
+        function createLoadingIndicator() {
+            const loadingDiv = document.createElement('div');
+            loadingDiv.id = 'loading-indicator';
+            loadingDiv.className = "flex justify-start";
+            loadingDiv.innerHTML = `
+                <div class="llm-bubble p-3 rounded-lg shadow flex items-center space-x-2">
+                    <svg class="animate-spin h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                    </svg>
+                    <span>Thinking... searching database...</span>
+                </div>
+            `;
+            chatMessages.appendChild(loadingDiv);
+            scrollToBottom();
+            return loadingDiv;
+        }
+
+        // Helper to create a movie card
+        function createMovieCard(movie) {
+            const card = document.createElement('div');
+            card.className = "bg-gray-700 p-3 rounded-lg shadow-xl flex flex-col sm:flex-row space-y-3 sm:space-y-0 sm:space-x-4 mt-2";
+
+            // Poster (using a placeholder if URL is missing or fails)
+            const posterUrl = movie.poster_url || "https://placehold.co/100x150/1f2937/ffffff?text=No+Poster";
+            const poster = `
+                <img src="${posterUrl}"
+                     onerror="this.onerror=null; this.src='https://placehold.co/100x150/1f2937/ffffff?text=No+Poster';"
+                     alt="${movie.title} poster"
+                     class="w-full sm:w-24 h-auto sm:h-36 object-cover rounded-md shadow-lg flex-shrink-0">
+            `;
+
+            // Details
+            const details = `
+                <div class="flex-grow text-white">
+                    <h4 class="text-lg font-bold text-blue-400">${movie.title} (${movie.year})</h4>
+                    <p class="text-sm text-yellow-400 mt-1 mb-2">
+                        Rating: ${movie.rating ? `${movie.rating.toFixed(1)}/10` : 'N/A'}
+                    </p>
+                    <p class="text-sm text-gray-300 line-clamp-3">${movie.overview}</p>
+                </div>
+            `;
+            card.innerHTML = poster + details;
+            return card;
+        }
+
+        // Main function to handle user input and API call
+        async function sendMessage() {
+            const query = userInput.value.trim();
+            if (!query) return;
+
+            // 1. Display user message and clear input
+            createUserMessage(query);
+            userInput.value = '';
+
+            // 2. Disable input and show loading indicator
+            sendButton.disabled = true;
+            userInput.disabled = true;
+            const loadingIndicator = createLoadingIndicator();
+
+            const payload = {
+                user_query: query,
+                k: 5
+            };
+
+            try {
+                // 3. Make API call to FastAPI backend
+                const response = await fetch(`${API_BASE_URL}${RECOMMEND_ENDPOINT}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+
+                if (!response.ok) {
+                    const errorData = await response.json();
+                    throw new Error(errorData.detail || `HTTP error! Status: ${response.status}`);
+                }
+
+                const data = await response.json();
+
+                // 4. Remove loading indicator
+                loadingIndicator.remove();
+
+                // 5. Display LLM's conversational recommendation text
+                createLLMMessage(data.recommendation_text);
+
+                // 6. Display movie cards (if any were retrieved)
+                if (data.movies && data.movies.length > 0) {
+                    const moviesDiv = document.createElement('div');
+                    moviesDiv.className = "flex justify-start w-full";
+                    const cardsContainer = document.createElement('div');
+                    cardsContainer.className = "space-y-4 my-4 p-4 bg-gray-900 rounded-lg shadow-inner w-full max-w-xl";
+
+                    data.movies.forEach(movie => {
+                        cardsContainer.appendChild(createMovieCard(movie));
+                    });
+
+                    moviesDiv.appendChild(cardsContainer);
+                    chatMessages.appendChild(moviesDiv);
+                }
+
+            } catch (error) {
+                console.error("Fetch error:", error);
+
+                // 4. Remove loading indicator
+                if (loadingIndicator) loadingIndicator.remove();
+
+                // Display error message
+                createLLMMessage(`I encountered an error while processing your request: ${error.message}. Please ensure the FastAPI server is running and the database is configured.`);
+            } finally {
+                // 7. Re-enable input
+                sendButton.disabled = false;
+                userInput.disabled = false;
+                userInput.focus();
+                scrollToBottom();
+            }
+        }
+    </script>
+</body>
+</html>
