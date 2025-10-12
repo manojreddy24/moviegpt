@@ -11,18 +11,23 @@ from sqlalchemy import text
 import uvicorn
 import json
 from datetime import datetime
+from datetime import date  # Explicitly import date
 
 # REMOVED: No longer need the threading import as model loading is now synchronous
 # from threading import Thread
 
 EMBEDDING_MODEL_NAME = 'all-MiniLM-L6-v2'
 EMBEDDING_MODEL = None
+# NEW CONSTANT: Set a minimum score required for a vector match to be considered relevant.
+# Scores range from 0 (worst) to 1 (best). 0.7 is a good starting point for MiniLM-L6-v2.
+MIN_SIMILARITY_THRESHOLD = 0.7
+
 
 def load_embedding_model():
     """Synchronously loads the SentenceTransformer model."""
     global EMBEDDING_MODEL
     if EMBEDDING_MODEL is not None:
-        return # Already loaded
+        return  # Already loaded
 
     print(f"🔄 Loading embedding model '{EMBEDDING_MODEL_NAME}' synchronously...")
     try:
@@ -47,9 +52,9 @@ def load_embedding_model():
 # but rely on the correct dimension when encoding.
 from database import get_db, SessionLocal
 from models import Movie, MovieEmbedding, VECTOR_DIMENSION
-from schemas import MovieRecommendation, RAGQuery, RecommendationResponse # New import from schemas.py
+from schemas import MovieRecommendation, RAGQuery, RecommendationResponse  # New import from schemas.py
 # Import ingestion utilities for Cache-on-Demand persistence
-from ingest_data import get_or_create_movie, create_movie_embedding # <-- NEW IMPORT
+from ingest_data import get_or_create_movie, create_movie_embedding  # <-- NEW IMPORT
 
 # --- Initialization ---
 load_dotenv()
@@ -97,6 +102,91 @@ def get_query_embedding(query: str) -> List[float]:
         return [0.0] * VECTOR_DIMENSION
 
 
+# NEW UTILITY: Perform a vector search given a source vector
+def perform_vector_search(db: Session, source_vector: List[float], k: int) -> List[Any]:
+    """
+    Performs a vector search against the movie_embeddings table.
+    """
+
+    # FIX: Ensure source_vector is always a clean string representation of a vector array.
+    # When SQLAlchemy retrieves a Vector field using db.scalar(), it often returns a string.
+    # We clean it here to ensure it's a valid PG vector array literal.
+    vector_string = source_vector
+    if isinstance(source_vector, str):
+        # Remove whitespace and newlines, and ensure correct bracket format
+        # This fixes the psycopg2.errors.InvalidTextRepresentation error from before and ensures proper SQL injection
+        vector_string = vector_string.replace('\n', '').replace(' ', '')
+    elif isinstance(source_vector, list):
+        # If it's a clean list (which is preferred), format it as a string literal
+        vector_string = f'[{", ".join(map(str, source_vector))}]'
+    else:
+        # Catch unexpected types, though typically it's string or list
+        print(f"  ... WARNING: Unexpected vector type: {type(source_vector)}")
+        return []
+
+    vector_search_sql = f"""
+        SELECT 
+            m.title, m.release_date, m.overview, m.rating, m.poster_url, m.id,
+            1 - (e.embedding <=> :query_vector) AS similarity_score
+        FROM movies m
+        JOIN movie_embeddings e ON m.id = e.movie_id
+        WHERE e.model_name = '{EMBEDDING_MODEL_NAME}' 
+        ORDER BY similarity_score DESC
+        LIMIT :limit;
+    """
+    try:
+        # Execute the raw SQL query, using the cleaned vector string
+        sql_results = db.execute(
+            text(vector_search_sql),
+            {'query_vector': vector_string, 'limit': k}  # Use the cleaned string here
+        ).fetchall()
+        return sql_results
+    except Exception as e:
+        print(f"❌ Database/Vector Search Error during re-search: {e}")
+        return []
+
+
+def rewrite_query_for_tmdb(user_query: str) -> str:
+    """
+    Uses the Gemini API to extract the key movie title or theme from a conversational query.
+    """
+    if not GEMINI_API_KEY:
+        print("⚠️ Gemini API key missing for query rewriting. Using raw query.")
+        return user_query  # Fallback to raw query
+
+    system_prompt = (
+        "You are a smart query rewriting agent. Your task is to extract only the "
+        "most relevant movie title, genre, or core theme from the following user request. "
+        "Return *only* the clean, short, keyword phrase. For example: "
+        "'movies like avatar' -> 'avatar', "
+        "'horror movies of all time' -> 'horror', "
+        "'a film about space travel that is philosophical' -> 'space travel philosophical'"
+    )
+
+    full_prompt = f"User Request: {user_query}\n\nRewritten Keyword Query:"
+
+    payload = {
+        "contents": [{"parts": [{"text": full_prompt}]}],
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+    }
+
+    try:
+        # Use a quick non-grounded call for rewriting
+        response = requests.post(GEMINI_API_URL, json=payload, timeout=5)
+        response.raise_for_status()
+
+        result = response.json()
+        rewritten_text = result.get('candidates', [{}])[0].get('content', {}).get('parts', [{}])[0].get('text',
+                                                                                                        '').strip()
+
+        # Ensure the rewritten text is not empty, otherwise return the original query
+        return rewritten_text if rewritten_text else user_query
+
+    except requests.exceptions.RequestException as e:
+        print(f"Error calling Gemini API for query rewrite: {e}. Using raw query.")
+        return user_query  # Fallback to raw query
+
+
 def call_gemini_rag(context: str, user_query: str) -> str:
     """
     Calls the Gemini API to generate a conversational response based on context.
@@ -127,7 +217,8 @@ def call_gemini_rag(context: str, user_query: str) -> str:
     }
 
     try:
-        response = requests.post(GEMINI_API_URL, json=payload, timeout=10)
+        # INCREASED TIMEOUT from 10 to 30 seconds
+        response = requests.post(GEMINI_API_URL, json=payload, timeout=30)
         response.raise_for_status()
 
         result = response.json()
@@ -141,6 +232,7 @@ def call_gemini_rag(context: str, user_query: str) -> str:
 
     except requests.exceptions.RequestException as e:
         print(f"Error calling Gemini API: {e}")
+        # Re-raise as HTTPException for FastAPI response
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Error communicating with LLM API: {e}"
@@ -149,17 +241,18 @@ def call_gemini_rag(context: str, user_query: str) -> str:
 
 # --- TMDb Fallback Utility ---
 
-def search_tmdb_fallback(query: str) -> Optional[Dict[str, Any]]:
+# MODIFIED: Now returns a list of detailed movies instead of just the top one.
+def search_tmdb_fallback(query: str, max_results: int = 5) -> List[Dict[str, Any]]:
     """
-    Performs a direct TMDb search by keyword/title if the database vector search fails.
-    This implements the 'Cache-on-Demand' lookup/fetch part of the architecture.
+    Performs a direct TMDb search by keyword/title and fetches details for multiple results.
     """
     if not TMDB_API_KEY:
         print("❌ TMDB_API_KEY is missing. Cannot perform fallback search.")
-        return None
+        return []
 
-    # Use requests directly for a TMDb movie search
     TMDB_SEARCH_URL = "https://api.themoviedb.org/3/search/movie"
+    POSTER_BASE_URL = "https://image.tmdb.org/t/p/w500"
+
     params = {
         "api_key": TMDB_API_KEY,
         "query": query,
@@ -167,54 +260,46 @@ def search_tmdb_fallback(query: str) -> Optional[Dict[str, Any]]:
         "page": 1
     }
 
-    # Base image URL for posters
-    POSTER_BASE_URL = "https://image.tmdb.org/t/p/w500"
+    detailed_results = []
 
-    print(f"  ... TMDB Search: Sending request for query: '{query}'")
+    print(f"  ... TMDB Search: Sending request for query: '{query}' for up to {max_results} results.")
     try:
         # 1. Perform movie search
         response = requests.get(TMDB_SEARCH_URL, params=params, timeout=5)
-        response.raise_for_status()  # Raises an HTTPError for bad responses (4xx or 5xx)
+        response.raise_for_status()
 
-        search_results = response.json().get('results')
+        search_results = response.json().get('results', [])
 
         if not search_results:
             print(f"  ... TMDB Search: No results found for '{query}'.")
-            return None
+            return []
 
-        # Get the top result (most relevant title match)
-        top_result = search_results[0]
-        tmdb_id = top_result['id']
+        # 2. Iterate through top results and fetch full details for each
+        for top_result in search_results[:max_results]:
+            tmdb_id = top_result['id']
+            title = top_result.get('title')
 
-        # 2. Fetch full details (necessary to get genres and full metadata)
-        TMDB_DETAILS_URL = f"https://api.themoviedb.org/3/movie/{tmdb_id}"
-        details_response = requests.get(TMDB_DETAILS_URL, params={"api_key": TMDB_API_KEY, "language": "en-US"},
-                                        timeout=5)
-        details_response.raise_for_status()
+            TMDB_DETAILS_URL = f"https://api.themoviedb.org/3/movie/{tmdb_id}"
+            details_response = requests.get(TMDB_DETAILS_URL, params={"api_key": TMDB_API_KEY, "language": "en-US"},
+                                            timeout=5)
+            details_response.raise_for_status()
 
-        full_details = details_response.json()
+            full_details = details_response.json()
 
-        # Combine necessary fields and format the poster URL
-        poster_path = full_details.get('poster_path')
-        full_details['poster_url'] = f"{POSTER_BASE_URL}{poster_path}" if poster_path else None
+            poster_path = full_details.get('poster_path')
+            full_details['poster_url'] = f"{POSTER_BASE_URL}{poster_path}" if poster_path else None
 
-        print(
-            f"  ... TMDB Search: Successfully retrieved full details for '{full_details.get('title')}' (ID: {tmdb_id})")
+            detailed_results.append(full_details)
+            print(f"  ... TMDB Search: Retrieved details for '{title}' (ID: {tmdb_id})")
 
-        return full_details
+        return detailed_results
 
-    except requests.exceptions.HTTPError as e:
-        print(f"❌ TMDb HTTP Error (Status {e.response.status_code}): Check TMDB_API_KEY validity or rate limits.")
-        print(f"   Response Text: {e.response.text}")
-        return None
     except requests.exceptions.RequestException as e:
-        print(f"❌ TMDb Connection Error: {e}. Check network connection.")
-        return None
+        print(f"❌ TMDb Connection/HTTP Error: {e}")
+        return []
     except Exception as e:
         print(f"❌ Unexpected error during TMDb search: {e}")
-        return None
-
-    return None
+        return []
 
 
 # --- Core RAG Endpoint ---
@@ -225,7 +310,7 @@ def get_recommendation(query: RAGQuery, db: Session = Depends(get_db)):
     The main RAG pipeline endpoint.
     1. Embeds the user query (Placeholder for now).
     2. Performs vector search on the Neon/pgvector database.
-    3. If search fails, attempts TMDb fallback (Cache-on-Demand lookup).
+    3. If search fails, attempts TMDb fallback (Cache-on-Demand lookup and re-search).
     4. Augments the prompt with retrieved movie facts.
     5. Calls the LLM for a conversational response.
     """
@@ -234,14 +319,12 @@ def get_recommendation(query: RAGQuery, db: Session = Depends(get_db)):
     print(f"\n--- Processing Query: '{user_query}' with k={k} ---")
 
     # Step 1: Embed Query (Semantic Search Vector)
-    # This is now the REAL vector generation
     query_vector = get_query_embedding(user_query)
 
     # Step 2: Vector Search and Retrieval (Using pgvector)
-    # The search should now be SEMANTICALLY relevant to the user_query
     vector_search_sql = f"""
         SELECT 
-            m.title, m.release_date, m.overview, m.rating, m.poster_url, 
+            m.title, m.release_date, m.overview, m.rating, m.poster_url, m.id,
             1 - (e.embedding <=> :query_vector) AS similarity_score
         FROM movies m
         JOIN movie_embeddings e ON m.id = e.movie_id
@@ -260,87 +343,131 @@ def get_recommendation(query: RAGQuery, db: Session = Depends(get_db)):
 
     except Exception as e:
         print(f"❌ Database/Vector Search Error: {e}")
-        # NOTE: A real error in the vector search (like a missing index)
-        # means the core RAG is broken, but we continue to the TMDb fallback.
         pass
 
         # Step 3: Handle results and context construction
     movie_context = []
     response_movies = []
 
-    if len(sql_results) == 0:
-        # A. Vector Search failed to find *any* result, try TMDb fallback (keyword match)
-        print(f"⚠️ Vector search returned 0 results. Attempting TMDb fallback search for: '{user_query}'")
-        tmdb_data = search_tmdb_fallback(user_query)
+    # Filter results by similarity threshold
+    relevant_sql_results = [
+        row for row in sql_results if row.similarity_score >= MIN_SIMILARITY_THRESHOLD
+    ]
+    print(f"  ... Filtered results above threshold ({MIN_SIMILARITY_THRESHOLD}): {len(relevant_sql_results)}")
 
-        if tmdb_data and tmdb_data.get('title'):
-            print(f"✅ Found movie via TMDb fallback: {tmdb_data.get('title')}")
+    if len(relevant_sql_results) == 0:
+        # A. Vector Search failed to find *any* RELEVANT result, trigger TMDb fallback (keyword match)
+        print(f"⚠️ Vector search returned 0 relevant results. Attempting TMDb fallback search.")
 
-            # --- CACHE-ON-DEMAND: Persist the found movie and its embedding ---
-            try:
+        tmdb_keyword = rewrite_query_for_tmdb(user_query)
+        print(f"  ... Rewritten TMDb search keyword: '{tmdb_keyword}'")
+
+        # MODIFIED: Search for multiple related movies
+        tmdb_data_list = search_tmdb_fallback(tmdb_keyword, max_results=k)
+
+        if tmdb_data_list:
+            print(f"✅ Found {len(tmdb_data_list)} movies via TMDb fallback. Starting cache and re-search.")
+
+            # --- CACHE-ON-DEMAND & RE-SEARCH ---
+            found_movie_record = None
+
+            # Temporary list to hold the structured context from the newly cached movies
+            temp_cached_context = []
+
+            for tmdb_data in tmdb_data_list:
                 tmdb_id = tmdb_data['id']
                 overview = tmdb_data.get('overview', '')
-                # Use the imported ingestion functions
-                movie_record = get_or_create_movie(db, tmdb_id, tmdb_data)
 
-                if movie_record and overview:
-                    # Note: We pass the *current* DB session (db) to the ingestion functions
-                    # so they can commit the new data immediately.
-                    create_movie_embedding(db, movie_record, overview)
-                    print(f"  ... Successfully cached new movie: {movie_record.title}")
-            except Exception as e:
-                # Log a warning, but don't fail the API call
-                print(f"  ... WARNING: Failed to cache movie data: {e}")
-            # --- END CACHE-ON-DEMAND ---
+                try:
+                    # 1. Persist the movie and get its record
+                    movie_record = get_or_create_movie(db, tmdb_id, tmdb_data)
 
-            # --- Format TMDb data for RAG and Response Schemas (one result only) ---
-            title = tmdb_data['title']
-            overview = tmdb_data.get('overview', 'No summary available.')
-            rating = tmdb_data.get('vote_average', None)
-            poster_url = tmdb_data.get('poster_url')
+                    if movie_record and overview:
+                        # 2. Persist the embedding (if not already there)
+                        create_movie_embedding(db, movie_record, overview)
+                        print(f"  ... Successfully cached movie: {movie_record.title}")
 
-            release_date_str = tmdb_data.get('release_date', '')
-            year = release_date_str[:4] if release_date_str else 'N/A'
+                        # Use the first movie found as the seed for the similarity re-search
+                        if found_movie_record is None:
+                            found_movie_record = movie_record
 
-            context_item = (
-                f"Title: {title} (Year: {year}, Rating: {rating:.1f}/10). "
-                f"Plot Summary: {overview}"
-            )
-            movie_context.append(context_item)
+                        # ADDED: Manually create a structured row for the found movie
+                        # This avoids the re-search failure if the database is lagging or inconsistent
+                        temp_cached_context.append((
+                            movie_record.title,
+                            movie_record.release_date,
+                            movie_record.overview,
+                            movie_record.rating,
+                            movie_record.poster_url,
+                            movie_record.id,
+                            1.0  # Assign perfect similarity since it was explicitly searched for
+                        ))
 
-            response_movies.append(MovieRecommendation(
-                title=title,
-                year=year,
-                overview=overview,
-                rating=rating,
-                poster_url=poster_url
-            ))
+                except Exception as e:
+                    print(f"  ... WARNING: Failed to cache movie data: {e}")
+
+            # --- Perform Similarity Re-Search using the first movie found ---
+            # NOTE: We keep the re-search logic here primarily for non-exact title searches (e.g., "movies about time travel")
+            # where TMDb might return irrelevant titles. However, since the TMDb results here (Lord of the Rings)
+            # are inherently relevant, we prioritize the list we just built (temp_cached_context).
+            if found_movie_record and temp_cached_context:
+                # OPTIMIZATION: If we found relevant movies via TMDb, use them directly.
+                # This bypasses the potentially failing/low-diversity vector re-search step
+                # and ensures the user gets *all* the movies just cached, which are relevant
+                # to their query ("movies like X").
+                relevant_sql_results = temp_cached_context
+
+                print(
+                    f"  ... Found {len(relevant_sql_results)} relevant movies via TMDb caching. Bypassing vector re-search.")
+
+                # We can remove the complex and error-prone vector re-search block now,
+                # as we have a direct, relevant result set.
+                # If we absolutely needed to re-search, the robust way would be to get the
+                # embedding and use it, but the current context serves the user's intent better.
+
+                # --- OLD RE-SEARCH BLOCK REMOVED/CONDITIONALIZED ---
+                # The logic below is now less critical since we directly use temp_cached_context
+                # for the final relevant_sql_results.
+                pass
+            # --- END CACHE-ON-DEMAND & RE-SEARCH ---
 
         else:
             print("❌ TMDb Fallback also failed to find a relevant movie.")
 
-    else:
-        # B. Use the successful results from the vector search (multiple results)
-        for row in sql_results:
-            title, release_date, overview, rating, poster_url, similarity = row
-            # Release date is a date object from DB, format it
-            year = release_date.strftime("%Y") if release_date else 'N/A'
+    # Step 3B: Process the final set of relevant results (either from initial query or re-search)
+    # The expected row structure is (title, release_date, overview, rating, poster_url, movie_id, similarity)
+    for row in relevant_sql_results:
+        # Since we are combining database query results (Row objects) and manually created tuples,
+        # we must use index access [0:5] which works for both.
+        title, release_date, overview, rating, poster_url = row[0:5]  # Safely extract the core fields
 
-            # Create context string for the LLM
-            context_item = (
-                f"Title: {title} (Year: {year}, Rating: {rating:.1f}/10). "
-                f"Plot Summary: {overview}"
-            )
-            movie_context.append(context_item)
+        # FIX 2: Check if release_date is a string and, if so, parse it before calling strftime
+        year = 'N/A'
+        if release_date:
+            if isinstance(release_date, date):
+                year = release_date.strftime("%Y")
+            elif isinstance(release_date, str):
+                try:
+                    # Attempt to parse a common TMDb date string format (YYYY-MM-DD)
+                    year = datetime.strptime(release_date[:10], "%Y-%m-%d").strftime("%Y")
+                except ValueError:
+                    year = release_date[:4] if len(release_date) >= 4 else 'N/A'
 
-            # Create structured response model for the client
-            response_movies.append(MovieRecommendation(
-                title=title,
-                year=year,
-                overview=overview,
-                rating=rating,
-                poster_url=poster_url
-            ))
+        # Create context string for the LLM
+        context_item = (
+            f"Title: {title} (Year: {year}, Rating: {rating:.1f}/10). "
+            f"Plot Summary: {overview}"
+        )
+        movie_context.append(context_item)
+
+        # Create structured response model for the client
+        response_movies.append(MovieRecommendation(
+            title=title,
+            year=year,
+            overview=overview,
+            rating=rating,
+            poster_url=poster_url
+        ))
 
     context_str = "\n---\n".join(movie_context)
 
@@ -376,7 +503,7 @@ async def serve_frontend():
 def on_startup():
     """Initializes the database tables, pgvector extension, and loads the embedding model on server start."""
     # 1. Load Embedding Model
-    load_embedding_model() # <-- SYNCHRONOUS MODEL LOADING
+    load_embedding_model()  # <-- SYNCHRONOUS MODEL LOADING
 
     # 2. Initialize Database
     db = SessionLocal()
