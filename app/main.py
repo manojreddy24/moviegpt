@@ -37,9 +37,8 @@ def load_embedding_model():
         print(f"✅ Embedding model '{EMBEDDING_MODEL_NAME}' loaded successfully.")
     except Exception as e:
         print(f"❌ Failed to load embedding model: {e}")
-        # Re-raise the exception to prevent the FastAPI server from starting if the model is crucial
-        # raise RuntimeError("Embedding model failed to load. Cannot start application.") from e
         # For robustness, we will keep it as a print statement, but the dummy vector warning will persist.
+        return [0.0] * VECTOR_DIMENSION
 
 
 # REMOVED: The background thread is removed to avoid the race condition.
@@ -75,8 +74,18 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL_NAME = "gemini-2.5-flash-preview-05-20"
 GEMINI_API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL_NAME}:generateContent?key={GEMINI_API_KEY}"
 
-
 # --- Utility Functions ---
+
+# Dictionary to map common keywords to TMDb genre IDs (partial list for demonstration)
+# This mapping is crucial for intelligent searching!
+TMDB_GENRE_MAP = {
+    'action': 28, 'adventure': 12, 'animation': 16, 'comedy': 35, 'crime': 80,
+    'documentary': 99, 'drama': 18, 'family': 10751, 'fantasy': 14, 'history': 36,
+    'horror': 27, 'music': 10402, 'mystery': 9648, 'romance': 10749, 'sci-fi': 878,
+    'tv movie': 10770, 'thriller': 53, 'war': 10752, 'western': 37, 'hollywood': 0
+    # Use 0 or special logic for broad terms
+}
+
 
 # NOTE: Implementing the real embedding function
 def get_query_embedding(query: str) -> List[float]:
@@ -187,6 +196,119 @@ def rewrite_query_for_tmdb(user_query: str) -> str:
         return user_query  # Fallback to raw query
 
 
+# NEW UTILITY: Function to use Google Search grounding for unknown movie queries
+def call_gemini_search_fallback(user_query: str) -> Dict[str, Any]:
+    """
+    Calls Gemini API with Google Search grounding to find information about a movie that could not be found via DB or TMDb.
+    This now uses a two-step LLM process: Search (raw text) -> Format (structured JSON).
+    """
+    print("  ... Gemini Search Fallback: Starting two-step search (Grounded Text -> Structured JSON).")
+    if not GEMINI_API_KEY:
+        return {
+            "recommendation_text": "The movie could not be found via database, TMDb, or Google Search fallback (API key is missing).",
+            "movies": []
+        }
+
+    # --- STEP 1: Grounded Search (Raw Text Output) ---
+    search_prompt = (
+        "You are a web search expert. The user is asking for a list of movies. "
+        "Use the Google Search grounding tool to find the top 5 relevant movies. "
+        "List the title, release year, a short plot summary, an average rating, and a direct URL to a poster image for each found movie. "
+        "Format the output as a clean, easy-to-read text list, one movie per line, including all details."
+    )
+    full_search_prompt = f"Find and list the details for the top 5 movies related to this query: {user_query}"
+
+    search_payload = {
+        "contents": [{"parts": [{"text": full_search_prompt}]}],
+        "tools": [{"google_search": {}}],  # Google Search tool is ON
+        "systemInstruction": {"parts": [{"text": search_prompt}]},
+    }
+
+    raw_search_text = ""
+    try:
+        # EXTENDED TIMEOUT TO 60 SECONDS
+        search_response = requests.post(GEMINI_API_URL, json=search_payload, timeout=60)
+        search_response.raise_for_status()
+        search_result = search_response.json()
+        raw_search_text = search_result.get('candidates', [{}])[0].get('content', {}).get('parts', [{}])[0].get('text',
+                                                                                                                '').strip()
+        print(f"  ... Step 1 (Search) succeeded. Raw text length: {len(raw_search_text)}")
+    except requests.exceptions.RequestException as e:
+        print(f"❌ Step 1 (Search) failed: {e}")
+        return {
+            "recommendation_text": f"I'm sorry, I couldn't access external search to find that movie right now. Error: {e}",
+            "movies": []
+        }
+
+    if not raw_search_text:
+        return {
+            "recommendation_text": f"I ran a web search for '{user_query}', but no movies were found.",
+            "movies": []
+        }
+
+    # --- STEP 2: Structured Formatting (JSON Output) ---
+    print("  ... Step 2: Formatting raw text into structured JSON.")
+
+    response_schema = {
+        "type": "OBJECT",
+        "properties": {
+            "recommendation_text": {"type": "STRING",
+                                    "description": "A brief, conversational introduction summarizing the following recommendations."},
+            "movies": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "title": {"type": "STRING"},
+                        "year": {"type": "STRING", "description": "The release year (e.g., '2023')."},
+                        "overview": {"type": "STRING", "description": "A very short, one-sentence plot summary."},
+                        "rating": {"type": "STRING", "description": "The average rating (e.g., '8.2' or 'N/A')."},
+                        "poster_url": {"type": "STRING",
+                                       "description": "The direct URL of the movie's image or poster."}
+                    },
+                    "required": ["title", "year", "overview", "rating", "poster_url"]
+                }
+            }
+        },
+        "required": ["recommendation_text", "movies"]
+    }
+
+    formatting_prompt = (
+        "Take the raw movie data provided below and restructure it into the exact JSON format requested in the schema. "
+        "Ensure the 'recommendation_text' provides a brief, conversational summary of the movies listed. "
+        "Raw Movie Data:\n---\n"
+        f"{raw_search_text}"
+        "\n---"
+    )
+
+    formatting_payload = {
+        "contents": [{"parts": [{"text": formatting_prompt}]}],
+        # Google Search tool is OFF here
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": response_schema
+        }
+    }
+
+    try:
+        formatting_response = requests.post(GEMINI_API_URL, json=formatting_payload, timeout=30)
+        formatting_response.raise_for_status()
+
+        format_result = formatting_response.json()
+        json_text = format_result.get('candidates', [{}])[0].get('content', {}).get('parts', [{}])[0].get('text', '{}')
+
+        # Parse the structured JSON response
+        parsed_json = json.loads(json_text)
+        return parsed_json
+
+    except (requests.exceptions.RequestException, json.JSONDecodeError) as e:
+        print(f"❌ Step 2 (Formatting/JSON Decode) failed: {e}")
+        return {
+            "recommendation_text": "I found the movie data, but failed to format it correctly for the cards. Please try again.",
+            "movies": []
+        }
+
+
 def call_gemini_rag(context: str, user_query: str) -> str:
     """
     Calls the Gemini API to generate a conversational response based on context.
@@ -212,7 +334,7 @@ def call_gemini_rag(context: str, user_query: str) -> str:
 
     payload = {
         "contents": [{"parts": [{"text": full_prompt}]}],
-        "tools": [{"google_search": {}}],  # Gemini Search Grounding
+        "tools": [{"google_search": {}}],  # Gemini Search Grounding for general knowledge/safety
         "systemInstruction": {"parts": [{"text": system_prompt}]},
     }
 
@@ -241,56 +363,116 @@ def call_gemini_rag(context: str, user_query: str) -> str:
 
 # --- TMDb Fallback Utility ---
 
-# MODIFIED: Now returns a list of detailed movies instead of just the top one.
 def search_tmdb_fallback(query: str, max_results: int = 5) -> List[Dict[str, Any]]:
     """
-    Performs a direct TMDb search by keyword/title and fetches details for multiple results.
+    Performs a smart TMDb fallback search using Discovery API based on keywords.
+    Prioritizes popularity and high ratings for genre/theme searches.
     """
     if not TMDB_API_KEY:
         print("❌ TMDB_API_KEY is missing. Cannot perform fallback search.")
         return []
 
-    TMDB_SEARCH_URL = "https://api.themoviedb.org/3/search/movie"
+    # New strategy: Use TMDb Discover endpoint for intelligent, genre-based searching
+    TMDB_DISCOVER_URL = "https://api.themoviedb.org/3/discover/movie"
     POSTER_BASE_URL = "https://image.tmdb.org/t/p/w500"
+
+    # 1. Attempt to map the query keyword to a TMDb Genre ID
+    genre_name = query.lower().split()[0]  # Simplistically takes the first word as a genre guess
+    genre_id = TMDB_GENRE_MAP.get(genre_name, None)
 
     params = {
         "api_key": TMDB_API_KEY,
-        "query": query,
         "language": "en-US",
-        "page": 1
+        "page": 1,
+        # Sort by best rating, but ensure it has enough votes (vote_count.desc)
+        "sort_by": "vote_average.desc",
+        "vote_count.gte": 100,  # Only consider movies with at least 100 votes for quality
+        "include_adult": False,
+        "primary_release_date.lte": datetime.now().strftime('%Y-%m-%d')
     }
 
-    detailed_results = []
+    # 2. Add genre filter if a matching genre ID was found
+    if genre_id and genre_id != 0:
+        params['with_genres'] = genre_id
+        print(f"  ... TMDB Search: Using Discover API for Genre ID: {genre_id} (Keyword: '{genre_name}')")
+    else:
+        # If it's not a clear genre (like 'lord of rings' or 'hollywood'), fall back to general title search
+        # This uses the less intelligent search endpoint, but is necessary for specific titles.
+        TMDB_SEARCH_URL = "https://api.themoviedb.org/3/search/movie"
+        params.pop("sort_by", None)  # Remove sorting for the search endpoint
+        params.pop("vote_count.gte", None)
+        params['query'] = query
 
-    print(f"  ... TMDB Search: Sending request for query: '{query}' for up to {max_results} results.")
+        print(f"  ... TMDB Search: Using standard Search API for Keyword: '{query}'")
+
+        try:
+            # 1. Perform movie search
+            response = requests.get(TMDB_SEARCH_URL, params=params, timeout=5)
+            response.raise_for_status()
+            search_results = response.json().get('results', [])
+
+            if not search_results:
+                print(f"  ... TMDB Search: No results found for '{query}'.")
+                return []
+
+            # Use the search results directly (no Discover API call needed)
+            detailed_results = []
+            for top_result in search_results[:max_results]:
+                tmdb_id = top_result['id']
+                title = top_result.get('title')
+
+                # Need full details to get genres/overview for good context
+                TMDB_DETAILS_URL = f"https://api.themoviedb.org/3/movie/{tmdb_id}"
+                details_response = requests.get(TMDB_DETAILS_URL, params={"api_key": TMDB_API_KEY, "language": "en-US"},
+                                                timeout=5)
+                details_response.raise_for_status()
+
+                full_details = details_response.json()
+                poster_path = full_details.get('poster_path')
+                full_details['poster_url'] = f"{POSTER_BASE_URL}{poster_path}" if poster_path else None
+                detailed_results.append(full_details)
+                print(f"  ... TMDB Search: Retrieved details for '{title}' (ID: {tmdb_id})")
+
+            return detailed_results
+
+        except requests.exceptions.RequestException as e:
+            print(f"❌ TMDb Connection/HTTP Error: {e}")
+            return []
+        except Exception as e:
+            print(f"❌ Unexpected error during TMDb search: {e}")
+            return []
+
+    # --- Discovery API execution (only if genre was found) ---
+    print(f"  ... TMDB Search: Sending Discovery request for up to {max_results} results.")
     try:
-        # 1. Perform movie search
-        response = requests.get(TMDB_SEARCH_URL, params=params, timeout=5)
+        response = requests.get(TMDB_DISCOVER_URL, params=params, timeout=5)
         response.raise_for_status()
-
         search_results = response.json().get('results', [])
 
         if not search_results:
-            print(f"  ... TMDB Search: No results found for '{query}'.")
+            print(f"  ... TMDB Search: No popular results found for the detected genre: '{genre_name}'.")
             return []
 
-        # 2. Iterate through top results and fetch full details for each
+        # Process the top popular results (no need for a second details fetch as Discover often has enough data)
+        detailed_results = []
         for top_result in search_results[:max_results]:
-            tmdb_id = top_result['id']
-            title = top_result.get('title')
+            # Construct a minimal details structure from the Discover response
+            poster_path = top_result.get('poster_path')
 
-            TMDB_DETAILS_URL = f"https://api.themoviedb.org/3/movie/{tmdb_id}"
-            details_response = requests.get(TMDB_DETAILS_URL, params={"api_key": TMDB_API_KEY, "language": "en-US"},
-                                            timeout=5)
-            details_response.raise_for_status()
-
-            full_details = details_response.json()
-
-            poster_path = full_details.get('poster_path')
-            full_details['poster_url'] = f"{POSTER_BASE_URL}{poster_path}" if poster_path else None
-
-            detailed_results.append(full_details)
-            print(f"  ... TMDB Search: Retrieved details for '{title}' (ID: {tmdb_id})")
+            # The discover endpoint provides enough initial data
+            movie_details = {
+                'id': top_result.get('id'),
+                'title': top_result.get('title'),
+                'overview': top_result.get('overview'),
+                'release_date': top_result.get('release_date'),
+                'vote_average': top_result.get('vote_average'),
+                'popularity': top_result.get('popularity'),
+                # Discover result often lacks full genre list, but we can manage
+                'genres': [{'name': genre_name.capitalize()}],
+                'poster_url': f"{POSTER_BASE_URL}{poster_path}" if poster_path else None
+            }
+            detailed_results.append(movie_details)
+            print(f"  ... TMDB Search: Discovered movie '{movie_details['title']}' (ID: {movie_details['id']})")
 
         return detailed_results
 
@@ -298,7 +480,7 @@ def search_tmdb_fallback(query: str, max_results: int = 5) -> List[Dict[str, Any
         print(f"❌ TMDb Connection/HTTP Error: {e}")
         return []
     except Exception as e:
-        print(f"❌ Unexpected error during TMDb search: {e}")
+        print(f"❌ Unexpected error during TMDb discover: {e}")
         return []
 
 
@@ -368,7 +550,7 @@ def get_recommendation(query: RAGQuery, db: Session = Depends(get_db)):
         if tmdb_data_list:
             print(f"✅ Found {len(tmdb_data_list)} movies via TMDb fallback. Starting cache and re-search.")
 
-            # --- CACHE-ON-DEMAND & RE-SEARCH ---
+            # --- CACHE-ON-DEMAND & USE FOUND RESULTS ---
             found_movie_record = None
 
             # Temporary list to hold the structured context from the newly cached movies
@@ -392,7 +574,7 @@ def get_recommendation(query: RAGQuery, db: Session = Depends(get_db)):
                             found_movie_record = movie_record
 
                         # ADDED: Manually create a structured row for the found movie
-                        # This avoids the re-search failure if the database is lagging or inconsistent
+                        # This ensures the new movies are used in the final recommendation context.
                         temp_cached_context.append((
                             movie_record.title,
                             movie_record.release_date,
@@ -406,35 +588,44 @@ def get_recommendation(query: RAGQuery, db: Session = Depends(get_db)):
                 except Exception as e:
                     print(f"  ... WARNING: Failed to cache movie data: {e}")
 
-            # --- Perform Similarity Re-Search using the first movie found ---
-            # NOTE: We keep the re-search logic here primarily for non-exact title searches (e.g., "movies about time travel")
-            # where TMDb might return irrelevant titles. However, since the TMDb results here (Lord of the Rings)
-            # are inherently relevant, we prioritize the list we just built (temp_cached_context).
-            if found_movie_record and temp_cached_context:
-                # OPTIMIZATION: If we found relevant movies via TMDb, use them directly.
-                # This bypasses the potentially failing/low-diversity vector re-search step
-                # and ensures the user gets *all* the movies just cached, which are relevant
-                # to their query ("movies like X").
+            # OPTIMIZATION: Use the movies found via TMDb as the context
+            if temp_cached_context:
                 relevant_sql_results = temp_cached_context
 
                 print(
                     f"  ... Found {len(relevant_sql_results)} relevant movies via TMDb caching. Bypassing vector re-search.")
 
-                # We can remove the complex and error-prone vector re-search block now,
-                # as we have a direct, relevant result set.
-                # If we absolutely needed to re-search, the robust way would be to get the
-                # embedding and use it, but the current context serves the user's intent better.
-
-                # --- OLD RE-SEARCH BLOCK REMOVED/CONDITIONALIZED ---
-                # The logic below is now less critical since we directly use temp_cached_context
-                # for the final relevant_sql_results.
-                pass
-            # --- END CACHE-ON-DEMAND & RE-SEARCH ---
-
         else:
-            print("❌ TMDb Fallback also failed to find a relevant movie.")
+            # B. TMDb Fallback failed, trigger Google Search grounding
+            print("❌ TMDb Fallback also failed to find a relevant movie. Attempting Google Search Fallback.")
 
-    # Step 3B: Process the final set of relevant results (either from initial query or re-search)
+            # Call the new function to get structured JSON from Google Search
+            search_data = call_gemini_search_fallback(user_query)
+
+            llm_response = search_data.get('recommendation_text',
+                                           f"I couldn't find structured information for '{user_query}'.")
+
+            # Map the structured JSON movies to the Pydantic model for the frontend
+            fallback_movies = [
+                MovieRecommendation(
+                    title=m.get('title', 'N/A'),
+                    year=m.get('year', 'N/A'),
+                    overview=m.get('overview', 'No summary available.'),
+                    # FIX: Safely parse rating, treating the string 'N/A' or empty strings as None
+                    rating=float(m.get('rating')) if isinstance(m.get('rating'), (float, int)) else
+                    (float(m.get('rating')) if m.get('rating') and m.get('rating') != 'N/A' else None),
+                    poster_url=m.get('poster_url')
+                )
+                for m in search_data.get('movies', [])
+            ]
+
+            # Return the LLM's text response and the structured cards
+            return RecommendationResponse(
+                recommendation_text=llm_response,
+                movies=fallback_movies
+            )
+
+    # Step 3B: Process the final set of relevant results (either from initial query or TMDb Fallback)
     # The expected row structure is (title, release_date, overview, rating, poster_url, movie_id, similarity)
     for row in relevant_sql_results:
         # Since we are combining database query results (Row objects) and manually created tuples,
@@ -472,7 +663,7 @@ def get_recommendation(query: RAGQuery, db: Session = Depends(get_db)):
     context_str = "\n---\n".join(movie_context)
 
     if not context_str:
-        # Final Fallback
+        # Final Fallback should be caught above by Google Search, but this handles edge cases.
         llm_response = f"I couldn't find any movie matching '{user_query}'. Try a more general theme, like 'dark comedy' or 'space adventure'."
     else:
         # Step 4: LLM Generation

@@ -142,7 +142,10 @@
             card.className = "bg-gray-700 p-3 rounded-lg shadow-xl flex flex-col sm:flex-row space-y-3 sm:space-y-0 sm:space-x-4 mt-2";
 
             // Poster (using a placeholder if URL is missing or fails)
+            // UPDATED: No longer relies on TMDb path format, uses full URL directly
             const posterUrl = movie.poster_url || "https://placehold.co/100x150/1f2937/ffffff?text=No+Poster";
+            const ratingDisplay = movie.rating != null ? `${movie.rating.toFixed(1)}/10` : 'N/A';
+
             const poster = `
                 <img src="${posterUrl}"
                      onerror="this.onerror=null; this.src='https://placehold.co/100x150/1f2937/ffffff?text=No+Poster';"
@@ -155,7 +158,7 @@
                 <div class="flex-grow text-white">
                     <h4 class="text-lg font-bold text-blue-400">${movie.title} (${movie.year})</h4>
                     <p class="text-sm text-yellow-400 mt-1 mb-2">
-                        Rating: ${movie.rating ? `${movie.rating.toFixed(1)}/10` : 'N/A'}
+                        Rating: ${ratingDisplay}
                     </p>
                     <p class="text-sm text-gray-300 line-clamp-3">${movie.overview}</p>
                 </div>
