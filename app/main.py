@@ -86,6 +86,10 @@ TMDB_GENRE_MAP = {
     # Use 0 or special logic for broad terms
 }
 
+# NEW CONSTANT: Keywords that suggest a need for Google Search over TMDb
+GOOGLE_PRIORITY_KEYWORDS = ['indian', 'bollywood', 'tollywood', 'korean', 'chinese', 'japanese', 'feel good',
+                            'best rated']
+
 
 # NOTE: Implementing the real embedding function
 def get_query_embedding(query: str) -> List[float]:
@@ -544,8 +548,19 @@ def get_recommendation(query: RAGQuery, db: Session = Depends(get_db)):
         tmdb_keyword = rewrite_query_for_tmdb(user_query)
         print(f"  ... Rewritten TMDb search keyword: '{tmdb_keyword}'")
 
-        # MODIFIED: Search for multiple related movies
-        tmdb_data_list = search_tmdb_fallback(tmdb_keyword, max_results=k)
+        # --- NEW LOGIC: CHECK FOR GOOGLE PRIORITY KEYWORDS ---
+        # If the query contains a high-context, low-TMDb-compatibility keyword, use Google Search immediately.
+        use_google_priority = any(kw in tmdb_keyword.lower() for kw in GOOGLE_PRIORITY_KEYWORDS)
+
+        if use_google_priority:
+            print(
+                f"  ... Priority keyword '{tmdb_keyword}' detected. Bypassing TMDb search for Google Search Fallback.")
+            # B. TMDb Fallback skipped, trigger Google Search grounding
+            # Continue to the Google Search block below (where it's handled outside the if/else)
+            tmdb_data_list = []
+        else:
+            # MODIFIED: Search for multiple related movies using TMDb
+            tmdb_data_list = search_tmdb_fallback(tmdb_keyword, max_results=k)
 
         if tmdb_data_list:
             print(f"✅ Found {len(tmdb_data_list)} movies via TMDb fallback. Starting cache and re-search.")
@@ -596,7 +611,7 @@ def get_recommendation(query: RAGQuery, db: Session = Depends(get_db)):
                     f"  ... Found {len(relevant_sql_results)} relevant movies via TMDb caching. Bypassing vector re-search.")
 
         else:
-            # B. TMDb Fallback failed, trigger Google Search grounding
+            # --- GOOGLE SEARCH FALLBACK (executed if TMDb was skipped or failed) ---
             print("❌ TMDb Fallback also failed to find a relevant movie. Attempting Google Search Fallback.")
 
             # Call the new function to get structured JSON from Google Search
@@ -612,8 +627,7 @@ def get_recommendation(query: RAGQuery, db: Session = Depends(get_db)):
                     year=m.get('year', 'N/A'),
                     overview=m.get('overview', 'No summary available.'),
                     # FIX: Safely parse rating, treating the string 'N/A' or empty strings as None
-                    rating=float(m.get('rating')) if isinstance(m.get('rating'), (float, int)) else
-                    (float(m.get('rating')) if m.get('rating') and m.get('rating') != 'N/A' else None),
+                    rating=_safe_float_conversion(m.get('rating')),  # NEW helper function applied here
                     poster_url=m.get('poster_url')
                 )
                 for m in search_data.get('movies', [])
@@ -674,6 +688,36 @@ def get_recommendation(query: RAGQuery, db: Session = Depends(get_db)):
         recommendation_text=llm_response,
         movies=response_movies
     )
+
+
+# --- NEW UTILITY FOR RATING CLEANUP ---
+def _safe_float_conversion(rating_str: Any) -> Optional[float]:
+    """
+    Safely converts a rating string (which may contain extra text like '/5' or 'N/A') to a float.
+    """
+    if rating_str is None or not isinstance(rating_str, str):
+        return None
+
+    # Clean the string by removing common non-numeric suffixes
+    clean_str = rating_str.strip().replace('/5', '').replace('/10', '').replace(' ', '')
+
+    if not clean_str or clean_str.lower() in ['n/a', 'na']:
+        return None
+
+    try:
+        # Check if the remaining string is numeric
+        return float(clean_str)
+    except ValueError:
+        # Handle cases where the string is still malformed (e.g., 'IMDb8.5')
+        # Try to extract the first set of digits/decimals
+        import re
+        match = re.search(r'[\d\.]+', clean_str)
+        if match:
+            try:
+                return float(match.group(0))
+            except ValueError:
+                return None
+        return None
 
 
 # --- Root Endpoint to Serve HTML ---
